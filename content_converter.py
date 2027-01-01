@@ -1,8 +1,10 @@
 import dataclasses
 import enum
+import hashlib
 import logging
 import os
 import re
+from collections import Counter
 
 import atlassian
 import pypandoc
@@ -18,8 +20,7 @@ JIRA_LINK_PATTERN = re.compile(r'\[(.+?)\|(.+?)\]')
 JIRA_UNNAMED_LINK_PATTERN = re.compile(r'\[([^|\n]+?)\]')
 # The format of an image in JIRA markdown is
 # !filename.png! or !some_pic.png|alt=image!
-JIRA_SIMPLE_IMG_PATTERN = re.compile(r'!([^|\n]+?)!')
-JIRA_IMG_PATTERN_WITH_PARAMS = re.compile(r'!(.+?)\|(.+?)!')
+JIRA_IMG_PATTERN = re.compile(r'!(?!\s)([^!|\n]+)(?:\|([^!\n]+))?!')
 
 
 class RelativeLinkType(enum.Enum):
@@ -40,6 +41,30 @@ class RelativeLink:
     wiki_link: str  # Link to be used in the final wiki page
 
 
+def _attachment_names(links: list[RelativeLink]) -> dict[str, str]:
+    """Map each distinct image path on this page to its Confluence filename."""
+    names = {
+        link.target_path: os.path.basename(link.target_path)
+        for link in links
+        if link.link_type == RelativeLinkType.IMAGE
+    }
+    counts = Counter(names.values())
+    for path, name in sorted(names.items()):
+        if counts[name] == 1:
+            continue
+
+        # Keep names stable when images are reordered on an existing page.
+        stem, ext = os.path.splitext(name)
+        suffix = hashlib.sha256(path.replace(os.sep, '/').encode()).hexdigest()[:12]
+        candidate = f'{stem}-{suffix}{ext}'
+        # A real file on the page may already have the generated name.
+        while candidate in counts:
+            candidate = '_' + candidate
+        names[path] = candidate
+        counts[candidate] = 1
+    return names
+
+
 class ContentConverter:
     """A wrapper around Pandoc, with Confluence-specific improvements
 
@@ -56,10 +81,10 @@ class ContentConverter:
         self.gh_root = gh_root
         self.repo_name = repo_name
 
-        self.files_to_attach_to_last_page: list[str] = []
+        self.files_to_attach_to_last_page: dict[str, str] = {}
 
     def convert_file_contents(self, file_path: str) -> str:
-        self.files_to_attach_to_last_page = []
+        self.files_to_attach_to_last_page = {}
 
         _, file_ext = os.path.splitext(file_path)
 
@@ -79,8 +104,7 @@ class ContentConverter:
         for pattern in (
             JIRA_LINK_PATTERN,
             JIRA_UNNAMED_LINK_PATTERN,
-            JIRA_SIMPLE_IMG_PATTERN,
-            JIRA_IMG_PATTERN_WITH_PARAMS,
+            JIRA_IMG_PATTERN,
         ):
             links.extend(self._extract_relative_links(file_path, contents, pattern))
 
@@ -88,6 +112,19 @@ class ContentConverter:
             logging.debug(
                 'Found %s relative links in %s: %s', len(links), file_path, links
             )
+
+        attachment_names = _attachment_names(links)
+        if attachment_names:
+            wiki_page_name = f'{self.repo_name}/{file_path}'
+            page_id = self.wiki_client.get_page_id(
+                os.environ['INPUT_SPACE-NAME'], wiki_page_name
+            )
+            if page_id:
+                for path, name in attachment_names.items():
+                    self._attach_to_page(page_id, path, name)
+            else:  # Page doesn't exist yet (is being created)
+                logging.debug('Deferring attachments for page %s', wiki_page_name)
+                self.files_to_attach_to_last_page = attachment_names
 
         for link in links:
             # First we decide what the wiki link will be
@@ -110,24 +147,7 @@ class ContentConverter:
                     link.wiki_link = self.gh_root + link.target_path
 
             elif link.link_type == RelativeLinkType.IMAGE:
-                _, attachment_name = os.path.split(link.target_path)
-                link.wiki_link = attachment_name
-
-                wiki_page_name = f'{self.repo_name}/{file_path}'
-                page_id = self.wiki_client.get_page_id(
-                    os.environ['INPUT_SPACE-NAME'], wiki_page_name
-                )
-
-                if page_id:
-                    self._attach_to_page(page_id, link.target_path)
-                else:  # Page doesn't exist yet (is being created)
-                    logging.debug(
-                        "%s needs to be attached to page %s, which hasn't"
-                        ' been created yet',
-                        link.target_path,
-                        wiki_page_name,
-                    )
-                    self.files_to_attach_to_last_page.append(link.target_path)
+                link.wiki_link = attachment_names[link.target_path]
 
             else:
                 raise Exception(f'Unexpected relative link type {link.link_type}')
@@ -150,13 +170,10 @@ class ContentConverter:
                 target = matching_groups[1]
             elif pattern == JIRA_UNNAMED_LINK_PATTERN:
                 text = target = matching_groups
-            elif pattern == JIRA_SIMPLE_IMG_PATTERN:
+            elif pattern == JIRA_IMG_PATTERN:
                 link_type = RelativeLinkType.IMAGE
-                text = target = matching_groups
-            elif pattern == JIRA_IMG_PATTERN_WITH_PARAMS:
-                link_type = RelativeLinkType.IMAGE
-                text = matching_groups[1]
-                target = matching_groups[0]
+                target, params = matching_groups
+                text = params or target
             else:
                 raise Exception(f'Unexpected link pattern {pattern}')
 
@@ -207,11 +224,9 @@ class ContentConverter:
             )
             return text
 
-    def _attach_to_page(self, page_id: str, attachment_path: str) -> None:
-        _, attachment_name = os.path.split(attachment_path)
-
-        # TODO This doesn't handle the case of a doc file including two different
-        # images with the same file name (#23)
+    def _attach_to_page(
+        self, page_id: str, attachment_path: str, attachment_name: str
+    ) -> None:
         logging.debug('Looking for an attachment named %s', attachment_name)
         attachments = self.wiki_client.get_attachments_from_content(
             page_id, filename=attachment_name
@@ -224,4 +239,6 @@ class ContentConverter:
             # compare that to the last commit on that file
         else:
             logging.info('Attaching file %s to page %s', attachment_path, page_id)
-            self.wiki_client.attach_file(filename=attachment_path, page_id=page_id)
+            self.wiki_client.attach_file(
+                filename=attachment_path, name=attachment_name, page_id=page_id
+            )

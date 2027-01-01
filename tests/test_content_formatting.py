@@ -280,7 +280,7 @@ def test_simple_link_to_image_new_page(wiki_mock):
     # exist at that time.
     wiki_mock.attach_file.assert_not_called()
     # Remember the information of the file to be attached
-    assert converter.files_to_attach_to_last_page == [linked_doc_path]
+    assert converter.files_to_attach_to_last_page == {linked_doc_path: 'cool_image.png'}
 
 
 def test_link_to_image_with_params(wiki_mock):

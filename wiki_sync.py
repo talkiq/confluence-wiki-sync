@@ -115,10 +115,12 @@ def sync_files(files: list[str]) -> bool:
         # Image attachments are decided when parsing the JIRA markdown contents of the
         # file. If the file is new in the latest commit, its wiki page hadn't been
         # created at that stage. So we go back and attach these images now.
-        for attachment_path in converter.files_to_attach_to_last_page:
+        for attachment_path, name in converter.files_to_attach_to_last_page.items():
             try:
                 logging.info('Attaching file %s to page %s', attachment_path, page_id)
-                wiki_client.attach_file(filename=attachment_path, page_id=page_id)
+                wiki_client.attach_file(
+                    filename=attachment_path, name=name, page_id=page_id
+                )
             except Exception:
                 logging.exception(
                     'Error attaching %s to %s:', attachment_path, file_path
