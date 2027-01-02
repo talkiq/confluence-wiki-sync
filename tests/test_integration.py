@@ -4,6 +4,7 @@ created/updated, and with the correct content
 """
 
 import os
+import re
 from unittest import mock
 
 import pytest
@@ -92,7 +93,9 @@ def test_page_created_with_attached_image(use_temp_dir, wiki_mock):
     )
     wiki_mock.update_or_create.assert_called_once()
     wiki_mock.attach_file.assert_called_once_with(
-        filename=attachment_path, page_id=doc_page_id
+        filename=os.path.normpath(attachment_path),
+        name=attachment_name,
+        page_id=doc_page_id,
     )
 
 
@@ -137,8 +140,58 @@ def test_new_image_attachment_to_existing_page(use_temp_dir, wiki_mock):
     )
     wiki_mock.update_or_create.assert_called_once()
     wiki_mock.attach_file.assert_called_once_with(
-        filename=attachment_path, page_id=doc_page_id
+        filename=os.path.normpath(attachment_path),
+        name=attachment_name,
+        page_id=doc_page_id,
     )
+
+
+@pytest.mark.parametrize('page_exists', [False, True])
+def test_images_with_same_name_in_different_folders(
+    use_temp_dir, tmp_path, wiki_mock, page_exists
+):
+    (tmp_path / 'bar').mkdir()
+    (tmp_path / 'foo/image.png').write_bytes(b'first')
+    (tmp_path / 'bar/image.png').write_bytes(b'second')
+    doc = tmp_path / 'hello.md'
+    doc.write_text(
+        '![First](foo/image.png) ![Second](bar/image.png)\n\n![](./foo/image.png)',
+        encoding='utf-8',
+    )
+
+    set_up_dummy_environment('SPACE', 'My docs')
+    pages = {'My docs': 12345}
+    if page_exists:
+        pages['repo/hello.md'] = 67890
+    wiki_mock.get_page_id.side_effect = lambda space, title: pages.get(title)
+    wiki_mock.update_or_create.return_value = {'id': 67890}
+    attachments = {}
+
+    def upload(filename, page_id, name=None):
+        assert page_id == 67890
+        name = name or os.path.basename(filename)
+        attachments[name] = (tmp_path / filename).read_bytes()
+
+    wiki_mock.attach_file.side_effect = upload
+    wiki_mock.get_attachments_from_content.side_effect = lambda page_id, filename: {
+        'results': [filename] if filename in attachments else []
+    }
+
+    assert wiki_sync.sync_files(['hello.md'])
+    body = wiki_mock.update_or_create.call_args.kwargs['body']
+    first, second, repeated = re.findall(r'!([^!|/\\]+\.png)(?:\|[^!]+)?!', body)
+    assert first != second
+    assert first == repeated
+    assert attachments == {first: b'first', second: b'second'}
+    assert wiki_mock.attach_file.call_count == 2
+
+    # Reordering the images on the next sync should reuse both attachments.
+    pages['repo/hello.md'] = 67890
+    doc.write_text('Look! ![](bar/image.png) ![First](foo/image.png)', encoding='utf-8')
+    assert wiki_sync.sync_files(['hello.md'])
+    body = wiki_mock.update_or_create.call_args.kwargs['body']
+    assert f'!{second}! !{first}|alt=First!' in body
+    assert wiki_mock.attach_file.call_count == 2
 
 
 def test_root_does_not_exist(wiki_mock):
